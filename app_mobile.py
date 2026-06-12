@@ -1,0 +1,299 @@
+import flet as ft
+import sqlite3
+import cv2
+import numpy as np
+
+# Konfigurasi Database (Sama dengan database asli kelompokmu)
+DB_LOGIN_PATH = "manajemen_akses.db"
+DB_ANALISIS_PATH = "logistik_hortikultura.db"
+
+def inisialisasi_db():
+    conn = sqlite3.connect(DB_LOGIN_PATH)
+    cursor = conn.cursor()
+    cursor.execute('''CREATE TABLE IF NOT EXISTS data_pengguna 
+                      (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT, password TEXT)''')
+    conn.commit()
+    conn.close()
+
+    conn = sqlite3.connect(DB_ANALISIS_PATH)
+    cursor = conn.cursor()
+    cursor.execute('''CREATE TABLE IF NOT EXISTS riwayat_pindai 
+                      (id INTEGER PRIMARY KEY AUTOINCREMENT, komoditas TEXT, kondisi TEXT, sisa_segar TEXT, suhu_simpan TEXT)''')
+    conn.commit()
+    conn.close()
+
+def rekomendasi_suhu(jenis):
+    if jenis == "Wortel": return "0 - 4 C"
+    elif jenis == "Cabai": return "7 - 10 C"
+    elif jenis == "Brokoli": return "0 - 2 C"
+    return "-"
+
+def cek_kondisi_citra(img_path, jenis):
+    img = cv2.imread(img_path)
+    if img is None: return "Error", "Gagal load gambar", -1
+
+    hsv = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2HSV)
+    
+    mask_orange = cv2.inRange(hsv, np.array([4, 65, 45]), np.array([22, 255, 255]))
+    mask_red = cv2.bitwise_or(
+        cv2.inRange(hsv, np.array([0, 100, 100]), np.array([10, 255, 255])),
+        cv2.inRange(hsv, np.array([170, 100, 100]), np.array([180, 255, 255]))
+    )
+    mask_green = cv2.inRange(hsv, np.array([35, 45, 35]), np.array([85, 255, 255]))
+    
+    total_pix = img.shape[0] * img.shape[1]
+    pct_orange = (cv2.countNonZero(mask_orange) / total_pix) * 100
+    pct_red = (cv2.countNonZero(mask_red) / total_pix) * 100
+    pct_green = (cv2.countNonZero(mask_green) / total_pix) * 100
+
+    if max(pct_orange, pct_red, pct_green) < 2:
+        return "Error", "Objek sayuran tidak dikenali.", -1
+
+    d = {"Wortel": pct_orange, "Cabai": pct_red, "Brokoli": pct_green}
+    warna_dominan = max(d, key=d.get)
+
+    if jenis != warna_dominan:
+        return "Error", f"Salah komoditas! Terdeteksi {warna_dominan}, bukan {jenis}.", -1
+
+    mask_clean = mask_orange if jenis == "Wortel" else (mask_red if jenis == "Cabai" else mask_green)
+    damage_pct = (cv2.countNonZero(cv2.bitwise_and(cv2.inRange(hsv, np.array([0,0,0]), np.array([180,255,70])), mask_clean)) / cv2.countNonZero(mask_clean)) * 100
+    yellow_pct = (cv2.countNonZero(cv2.bitwise_and(cv2.inRange(hsv, np.array([18,40,40]), np.array([40,255,255])), mask_clean)) / cv2.countNonZero(mask_clean)) * 100
+    mean_sat = np.mean(hsv[:,:,1])
+
+    score = 0
+    if damage_pct > 10: score += 4
+    elif damage_pct > 3: score += 2
+    if jenis in ["Brokoli", "Cabai"] and yellow_pct > 15: score += 2
+    if mean_sat < 60: score += 2
+    elif mean_sat < 90: score += 1
+
+    if score >= 4: status, sisa = "BUSUK / RUSAK", 0
+    elif score >= 2: status, sisa = "Kurang Segar", 2
+    else: status, sisa = "Segar & Alami", 4
+
+    return jenis, status, sisa
+
+def main(page: ft.Page):
+    page.title = "Optimalisasi Logistik Pertanian"
+    page.theme_mode = "light"
+    page.scroll = "adaptive"
+    
+    inisialisasi_db()
+    selected_image_path = ft.Text(visible=False)
+    
+    def show_alert(message, title="Informasi"):
+        def close_dlg(e):
+            page.dialog.open = False
+            page.update()
+        page.dialog = ft.AlertDialog(
+            title=ft.Text(title),
+            content=ft.Text(message),
+            actions=[ft.TextButton("OK", on_click=close_dlg)],
+        )
+        page.dialog.open = True
+        page.update()
+
+    def ganti_halaman(view_name):
+        page.views.clear()
+        if view_name == "login":
+            page.views.append(view_login())
+        elif view_name == "signup":
+            page.views.append(view_signup())
+        elif view_name == "dashboard":
+            page.views.append(view_dashboard())
+        page.update()
+
+    # ==================== VIEW: LOGIN ====================
+    def view_login():
+        txt_user = ft.TextField(label="Username / Email", width=330, border_radius=8)
+        txt_pass = ft.TextField(label="Password", password=True, can_reveal_password=True, width=330, border_radius=8)
+        
+        def proses_login(e):
+            if not txt_user.value or not txt_pass.value:
+                show_alert("Semua data wajib diisi!", "Gagal")
+                return
+            conn = sqlite3.connect(DB_LOGIN_PATH)
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM data_pengguna WHERE email=? AND password=?", (txt_user.value, txt_pass.value))
+            user = cursor.fetchone()
+            conn.close()
+            
+            if user:
+                ganti_halaman("dashboard")
+            else:
+                show_alert("Username atau Password salah!", "Gagal")
+
+        return ft.View(
+            route="/login",
+            controls=[
+                ft.Container(
+                    padding=30,
+                    content=ft.Column(
+                        controls=[
+                            ft.Text("LOG IN", size=26, weight="bold", color="green800"),
+                            ft.Text("Sistem Logistik Hortikultura", size=13, color="grey600"),
+                            txt_user, 
+                            txt_pass,
+                            ft.ElevatedButton("LOG IN", on_click=proses_login, bgcolor="green700", color="white", width=330, height=50),
+                            ft.TextButton("Create Account", on_click=lambda _: ganti_halaman("signup"))
+                        ],
+                        horizontal_alignment="center"
+                    )
+                )
+            ]
+        )
+
+    # ==================== VIEW: SIGN UP ====================
+    def view_signup():
+        txt_email = ft.TextField(label="Email", width=330, border_radius=8)
+        txt_pass = ft.TextField(label="Password", password=True, width=330, border_radius=8)
+        txt_confirm = ft.TextField(label="Confirm Password", password=True, width=330, border_radius=8)
+
+        def proses_signup(e):
+            if not txt_email.value or not txt_pass.value:
+                show_alert("Semua data harus diisi!", "Error")
+                return
+            if txt_pass.value != txt_confirm.value:
+                show_alert("Password tidak sama!", "Error")
+                return
+            try:
+                conn = sqlite3.connect(DB_LOGIN_PATH)
+                cursor = conn.cursor()
+                cursor.execute("INSERT INTO data_pengguna (email, password) VALUES (?, ?)", (txt_email.value, txt_pass.value))
+                conn.commit()
+                conn.close()
+                show_alert("Akun berhasil dibuat!", "Sukses")
+                ganti_halaman("login")
+            except Exception as ex:
+                show_alert(f"Gagal mendaftar: {ex}", "Error")
+
+        return ft.View(
+            route="/signup",
+            controls=[
+                ft.Container(
+                    padding=30,
+                    content=ft.Column(
+                        controls=[
+                            ft.Text("SIGN UP", size=26, weight="bold", color="green800"),
+                            txt_email, 
+                            txt_pass, 
+                            txt_confirm,
+                            ft.ElevatedButton("SIGN UP", on_click=proses_signup, bgcolor="green700", color="white", width=330, height=50),
+                            ft.TextButton("Sudah punya akun? Log In", on_click=lambda _: ganti_halaman("login"))
+                        ],
+                        horizontal_alignment="center"
+                    )
+                )
+            ]
+        )
+
+    # ==================== VIEW: DASHBOARD ====================
+    def view_dashboard():
+        cb_komoditas = ft.Dropdown(
+            label="Pilih Komoditas",
+            options=[ft.dropdown.Option("Wortel"), ft.dropdown.Option("Cabai"), ft.dropdown.Option("Brokoli")],
+            value="Wortel", width=330
+        )
+        
+        lbl_info = ft.Text(
+            "Hasil Pindai Sistem\n====================\nKomoditas   : -\nKondisi     : -\nSisa Segar  : -\nSuhu Simpan : -", 
+            size=14, font_family="monospace"
+        )
+        
+        img_preview = ft.Image(
+            src="https://placehold.co/400x220?text=Ambil+Foto+Sayuran", 
+            width=400, height=220, fit="contain"
+        )
+        
+        dt_riwayat = ft.DataTable(
+            columns=[
+                ft.DataColumn(ft.Text("ID")),
+                ft.DataColumn(ft.Text("Nama")),
+                ft.DataColumn(ft.Text("Kondisi")),
+                ft.DataColumn(ft.Text("Sisa")),
+                ft.DataColumn(ft.Text("Suhu")),
+            ],
+            rows=[]
+        )
+
+        def refresh_table():
+            dt_riwayat.rows.clear()
+            try:
+                conn = sqlite3.connect(DB_ANALISIS_PATH)
+                cursor = conn.cursor()
+                cursor.execute("SELECT id, komoditas, kondisi, sisa_segar, suhu_simpan FROM riwayat_pindai ORDER BY id DESC")
+                for row in cursor.fetchall():
+                    dt_riwayat.rows.append(ft.DataRow(cells=[ft.DataCell(ft.Text(str(cell))) for cell in row]))
+                conn.close()
+            except:
+                pass
+            page.update()
+
+        def on_file_result(e: ft.FilePickerResultEvent):
+            if e.files:
+                selected_image_path.value = e.files[0].path
+                img_preview.src = e.files[0].path
+                page.update()
+
+        file_picker = ft.FilePicker(on_result=on_file_result)
+        page.overlay.append(file_picker)
+
+        def jalankan_analisis(e):
+            if not selected_image_path.value:
+                show_alert("Silakan pilih foto terlebih dahulu lewat kamera/galeri!", "Peringatan")
+                return
+            
+            nama, kondisi, sisa = cek_kondisi_citra(selected_image_path.value, cb_komoditas.value)
+            if sisa == -1:
+                show_alert(kondisi, "Error Analisis")
+                return
+                
+            suhu = rekomendasi_suhu(nama)
+            sisa_hari = f"{sisa} Hari"
+            
+            lbl_info.value = f"Hasil Pindai Sistem\n====================\nKomoditas   : {nama}\nKondisi     : {kondisi}\nSisa Segar  : {sisa_hari}\nSuhu Simpan : {suhu}"
+            
+            conn = sqlite3.connect(DB_ANALISIS_PATH)
+            cursor = conn.cursor()
+            cursor.execute("INSERT INTO riwayat_pindai (komoditas, kondisi, sisa_segar, suhu_simpan) VALUES (?, ?, ?, ?)", (nama, kondisi, sisa_hari, suhu))
+            conn.commit()
+            conn.close()
+            
+            refresh_table()
+
+        refresh_table()
+
+        return ft.View(
+            route="/dashboard",
+            controls=[
+                ft.AppBar(
+                    title=ft.Text("MOBILE LOGISTIK HORTIKULTURA", size=16, weight="bold"), 
+                    bgcolor="green700", 
+                    color="white"
+                ),
+                ft.Column([
+                    ft.Card(content=ft.Container(padding=12, content=ft.Column([
+                        ft.Text("Scanner Utama", weight="bold", size=15, color="green800"),
+                        cb_komoditas,
+                        img_preview,
+                        ft.Row([
+                            ft.ElevatedButton("Kamera / Galeri", on_click=lambda _: file_picker.pick_files(allow_multiple=False, file_type="image"), bgcolor="orange700", color="white"),
+                            ft.ElevatedButton("Pindai Sayur", on_click=jalankan_analisis, bgcolor="green700", color="white"),
+                        ], alignment="center")
+                    ]))),
+                    ft.Card(content=ft.Container(padding=12, content=ft.Column([
+                        ft.Text("Output Analisis Citra", weight="bold", size=15, color="green800"),
+                        lbl_info,
+                    ]))),
+                    ft.Card(content=ft.Container(padding=12, content=ft.Column([
+                        ft.Text("Riwayat Database", weight="bold", size=15, color="green800"),
+                        ft.Container(content=dt_riwayat, height=180, scroll="adaptive")
+                    ]))),
+                ], scroll="adaptive")
+            ]
+        )
+
+    ganti_halaman("login")
+
+if __name__ == "__main__":
+    ft.app(target=main)
